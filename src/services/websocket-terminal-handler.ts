@@ -1,8 +1,12 @@
 /**
- * WebSocket Terminal Handler - Manages WebSocket connections for terminal sessions
+ * WebSocket Terminal Handler - connects one browser to one terminal session
+ *
+ * Browser to server: JSON text, `init`, `data`, `resize` or `ping`.
+ * Server to browser: binary frames are raw terminal output; text frames are JSON
+ * `status` messages (`starting`, `ready` or `ended`).
  */
 import { WebSocket } from 'ws';
-import { TerminalService, TerminalSession, TerminalMessage } from './terminal-service';
+import { TerminalService, TerminalSession } from './terminal-service';
 import { Logger } from '../utils/logger';
 
 export interface WebSocketTerminalConfig {
@@ -10,240 +14,130 @@ export interface WebSocketTerminalConfig {
   defaultRows: number;
   heartbeatInterval: number;
   maxIdleTime: number;
+  maxSessionTime: number;
+}
+
+type ClientMessage =
+  | { type: 'init' | 'resize'; cols?: unknown; rows?: unknown }
+  | { type: 'data'; data?: unknown }
+  | { type: 'ping' };
+
+export type SessionState = 'starting' | 'ready' | 'ended';
+
+/** Keep a client-supplied size within what a terminal can sensibly be. */
+const clampSize = (value: unknown, fallback: number, max: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), 2), max) : fallback;
+
+const minutes = (ms: number) => `${Math.round(ms / 60_000)} minutes`;
+
+export function sendStatus(ws: WebSocket, state: SessionState, message: string): void {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'status', state, message }));
 }
 
 export class WebSocketTerminalHandler {
   private session: TerminalSession | null = null;
-  private heartbeatTimer: NodeJS.Timeout | null = null;
-  private lastActivity: number = Date.now();
-  private logger: Logger;
+  private readonly timers: NodeJS.Timeout[] = [];
+  private lastInput = Date.now();
+  private responding = true;
+  private finished = false;
 
   constructor(
     private ws: WebSocket,
     private terminalService: TerminalService,
     private config: WebSocketTerminalConfig,
-    logger: Logger
+    private logger: Logger
   ) {
-    this.logger = logger.child({ component: 'WebSocketTerminalHandler' });
-    this.setupWebSocketHandlers();
-    this.startHeartbeat();
+    this.ws.on('message', (data) => this.handleMessage(data.toString()));
+    this.ws.on('pong', () => { this.responding = true; });
+    this.ws.on('close', () => this.finish());
+    this.ws.on('error', (error) => {
+      this.logger.error('WebSocket error', { error: String(error) });
+      this.finish();
+    });
+
+    this.timers.push(
+      setInterval(() => this.checkConnection(), config.heartbeatInterval),
+      setTimeout(
+        () => this.finish(`Sessions last ${minutes(config.maxSessionTime)}, and this one is up.`),
+        config.maxSessionTime
+      )
+    );
   }
 
-  private setupWebSocketHandlers(): void {
-    this.ws.on('message', this.handleMessage.bind(this));
-    this.ws.on('close', this.handleClose.bind(this));
-    this.ws.on('error', this.handleError.bind(this));
-    this.ws.on('pong', this.handlePong.bind(this));
-  }
-
-  private handleMessage(data: Buffer): void {
-    this.updateActivity();
-
+  private handleMessage(raw: string): void {
+    let message: ClientMessage;
     try {
-      // Try to parse as JSON message first
-      const message = this.parseMessage(data);
-      
-      if (message) {
-        this.handleStructuredMessage(message);
-      } else {
-        // Treat as raw terminal input
-        this.handleTerminalInput(data.toString());
-      }
-    } catch (error) {
-      this.logger.error('Error handling WebSocket message', { error });
-    }
-  }
-
-  private parseMessage(data: Buffer): TerminalMessage | null {
-    try {
-      return JSON.parse(data.toString()) as TerminalMessage;
+      message = JSON.parse(raw);
     } catch {
-      return null; // Not a JSON message
+      return this.logger.warn('Ignored a message that is not JSON');
     }
-  }
 
-  private handleStructuredMessage(message: TerminalMessage): void {
-    this.logger.debug('Received structured message', { type: message.type });
-
-    switch (message.type) {
+    switch (message?.type) {
       case 'init':
-        this.initializeTerminal(message);
+        void this.startSession(message.cols, message.rows);
         break;
       case 'resize':
-        this.handleResize(message);
-        break;
-      case 'ping':
-        this.handlePing();
+        this.session?.resize(...this.size(message.cols, message.rows));
         break;
       case 'data':
-        if (message.data) {
-          this.handleTerminalInput(message.data);
+        if (typeof message.data === 'string') {
+          this.lastInput = Date.now();
+          this.session?.write(message.data);
         }
         break;
+      case 'ping':
+        break;
       default:
-        this.logger.warn('Unknown message type', { type: message.type });
+        this.logger.warn('Ignored a message of unknown type');
     }
   }
 
-  private async initializeTerminal(message: TerminalMessage): Promise<void> {
-    if (this.session?.isActive) {
-      this.logger.warn('Terminal already initialized');
-      return;
-    }
+  private size(cols: unknown, rows: unknown): [number, number] {
+    return [clampSize(cols, this.config.defaultCols, 500), clampSize(rows, this.config.defaultRows, 200)];
+  }
 
+  private async startSession(cols: unknown, rows: unknown): Promise<void> {
+    if (this.session || this.finished) return; // one pod per connection, however often it asks
+
+    const session = this.terminalService.createSession(...this.size(cols, rows));
+    this.session = session;
+    session.on('data', (data: Buffer) => {
+      if (this.ws.readyState === WebSocket.OPEN) this.ws.send(data, { binary: true });
+    });
+    session.on('ended', () => this.finish('The shell exited.'));
+
+    sendStatus(this.ws, 'starting', 'Starting a pod for you.');
     try {
-      const cols = message.cols || this.config.defaultCols;
-      const rows = message.rows || this.config.defaultRows;
-
-      this.session = this.terminalService.createSession({
-        cols,
-        rows,
-        welcomeMessage: 'Kubernetes Terminal Ready!\\nTry: k9s, kubectl, htop, nano'
-      });
-
-      this.setupTerminalHandlers();
-      await this.session.start();
-
-      this.sendMessage({
-        type: 'data',
-        data: `\r\n\x1b[32mTerminal initialized (${cols}x${rows})\x1b[0m\r\n`
-      });
-
-      this.logger.info('Terminal session initialized', { 
-        sessionId: this.session.sessionId, 
-        pid: this.session.pid,
-        size: `${cols}x${rows}`
-      });
-
+      await session.start();
+      if (this.finished) return;
+      this.lastInput = Date.now();
+      sendStatus(this.ws, 'ready', 'Connected.');
+      this.logger.info('Terminal session ready', { sessionId: session.sessionId });
     } catch (error) {
-      this.logger.error('Failed to initialize terminal', { error });
-      this.sendError('Failed to initialize terminal');
+      this.logger.error('Failed to start terminal session', { error: String(error) });
+      this.finish('The pod didn’t start. Please try again in a minute.');
     }
   }
 
-  private setupTerminalHandlers(): void {
-    if (!this.session) return;
-
-    this.session.on('data', (data: string) => {
-      this.sendMessage({ type: 'data', data });
-    });
-
-    this.session.on('exit', ({ exitCode, signal }) => {
-      this.logger.info('Terminal session exited', { exitCode, signal });
-      this.sendMessage({
-        type: 'data',
-        data: `\r\n\x1b[31mSession ended (exit code: ${exitCode})\x1b[0m\r\n`
-      });
-      this.cleanup();
-    });
-
-    this.session.on('error', (error) => {
-      this.logger.error('Terminal session error', { error });
-      this.sendError(`Terminal error: ${error.message}`);
-    });
-  }
-
-  private handleResize(message: TerminalMessage): void {
-    if (!message.cols || !message.rows) {
-      this.logger.warn('Invalid resize message', { message });
-      return;
+  private checkConnection(): void {
+    if (Date.now() - this.lastInput > this.config.maxIdleTime) {
+      return this.finish(`Closed after ${minutes(this.config.maxIdleTime)} without any typing.`);
     }
-
-    if (this.session?.isActive) {
-      this.session.resize(message.cols, message.rows);
-      this.logger.debug('Terminal resized', { 
-        cols: message.cols, 
-        rows: message.rows 
-      });
+    if (!this.responding) {
+      this.ws.terminate();
+      return this.finish();
     }
+    this.responding = false;
+    this.ws.ping();
   }
 
-  private handleTerminalInput(data: string): void {
-    if (this.session?.isActive) {
-      this.session.write(data);
-    } else {
-      this.logger.warn('Received input for inactive terminal session');
-    }
-  }
-
-  private handlePing(): void {
-    this.sendMessage({ type: 'ping' });
-  }
-
-  private handlePong(): void {
-    this.updateActivity();
-  }
-
-  private handleClose(): void {
-    this.logger.info('WebSocket connection closed');
-    this.cleanup();
-  }
-
-  private handleError(error: Error): void {
-    this.logger.error('WebSocket error', { error });
-    this.cleanup();
-  }
-
-  private sendMessage(message: TerminalMessage): void {
-    if (this.ws.readyState === WebSocket.OPEN) {
-      try {
-        if (message.type === 'data' && message.data) {
-          // Send raw data for terminal output
-          this.ws.send(message.data);
-        } else {
-          // Send structured messages as JSON
-          this.ws.send(JSON.stringify(message));
-        }
-      } catch (error) {
-        this.logger.error('Error sending WebSocket message', { error });
-      }
-    }
-  }
-
-  private sendError(message: string): void {
-    this.sendMessage({
-      type: 'data',
-      data: `\r\n\x1b[31mError: ${message}\x1b[0m\r\n`
-    });
-  }
-
-  private updateActivity(): void {
-    this.lastActivity = Date.now();
-  }
-
-  private startHeartbeat(): void {
-    this.heartbeatTimer = setInterval(() => {
-      const idleTime = Date.now() - this.lastActivity;
-      
-      if (idleTime > this.config.maxIdleTime) {
-        this.logger.info('Closing idle connection', { idleTime });
-        this.cleanup();
-        return;
-      }
-
-      // Send ping to keep connection alive
-      if (this.ws.readyState === WebSocket.OPEN) {
-        this.ws.ping();
-      }
-    }, this.config.heartbeatInterval);
-  }
-
-  private cleanup(): void {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-
-    if (this.session?.isActive) {
-      this.session.close();
-    }
-
-    if (this.ws.readyState === WebSocket.OPEN) {
-      try {
-        this.ws.close();
-      } catch (error) {
-        this.logger.error('Error closing WebSocket', { error });
-      }
-    }
+  /** End the session, delete its pod and close the socket, telling the visitor why. */
+  private finish(reason?: string): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.timers.forEach((timer) => clearTimeout(timer));
+    void this.session?.close();
+    if (reason) sendStatus(this.ws, 'ended', reason);
+    if (this.ws.readyState === WebSocket.OPEN) this.ws.close(1000);
   }
 }

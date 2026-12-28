@@ -1,229 +1,202 @@
 /**
- * Terminal Service - Manages PTY processes and their lifecycle
+ * Terminal Service - one throwaway pod and one exec'd shell per session
  */
-import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
-import { PassThrough } from 'stream';
-import { k9sPodManifest } from '../k9s/k9s';
-import { createPod, deletePod, createExec } from '../utils/k8s';
 import { EventEmitter } from 'events';
+import { PassThrough, Writable } from 'stream';
+import type { V1Pod } from '@kubernetes/client-node';
+import { buildTerminalPod, TERMINAL_CONTAINER, TERMINAL_POD_PREFIXES } from '../k9s/terminal-pod';
+import { createExec, createPod, deletePod, getPod, listPods } from '../utils/k8s';
+import { getK9sConfig, getTerminalConfig } from '../config/app-config';
+import { createLogger } from '../utils/logger';
 
-export interface TerminalConfig {
-  shell?: string;
-  shellArgs?: string[];
-  cols: number;
-  rows: number;
-  cwd?: string;
-  env?: Record<string, string>;
-  welcomeMessage?: string;
-}
+const logger = createLogger('terminal-service');
 
-export interface TerminalMessage {
-  type: 'data' | 'resize' | 'init' | 'ping';
-  data?: string;
-  cols?: number;
-  rows?: number;
-  term?: string;
-}
+const POD_POLL_MS = 500;
+const POD_START_TIMEOUT_MS = 60_000; // allows for a first image pull
 
-export class TerminalSession extends EventEmitter {
-  private childProcess: ChildProcessWithoutNullStreams | null = null;
-  private podName: string | null = null;
-  private podNamespace: string = 'k9s';
-  private execStream: PassThrough | null = null;
-  private closed = false;
-  public readonly sessionId: string;
+/** Set up, then hand over to an interactive shell, which inherits the process limit. */
+const SHELL_COMMAND = [
+  '/bin/sh',
+  '-c',
+  [
+    'ulimit -u 256', // stops a fork bomb
+    // RBAC already refuses changes; this stops k9s from offering them
+    'mkdir -p "$K9S_CONFIG_DIR" && printf "k9s:\\n  readOnly: true\\n" > "$K9S_CONFIG_DIR/config.yaml"',
+    'exec /bin/sh'
+  ].join('; ')
+];
 
-  constructor(
-    sessionId: string,
-    private config: TerminalConfig
-  ) {
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Where the pod's output goes. The Kubernetes client treats a stdout with `columns`,
+ * `rows` and a 'resize' event as a real terminal and forwards its size to the pod.
+ */
+class TerminalOutput extends Writable {
+  constructor(public columns: number, public rows: number, private onOutput: (data: Buffer) => void) {
     super();
-    this.sessionId = sessionId;
   }
 
-  async start(): Promise<void> {
-    if (this.childProcess || this.execStream) {
-      throw new Error('Terminal session already started');
-    }
-
-    // Step 1: Create the pod using the k9sPodManifest
-    const pod = await createPod(k9sPodManifest, {});
-    if (!pod || !pod.metadata || !pod.metadata.name) {
-      throw new Error('Failed to create pod');
-    }
-    this.podName = pod.metadata.name;
-
-    // Step 2: Wait for pod to be running
-    let phase = '';
-    for (let i = 0; i < 30; i++) {
-      const statusPod = await (await import('../utils/k8s')).getPodStatus(pod);
-  phase = statusPod?.status?.phase || '';
-      if (phase === 'Running') break;
-      await new Promise(res => setTimeout(res, 1000));
-    }
-    if (phase !== 'Running') {
-      throw new Error('Pod did not become ready');
-    }
-
-    // Step 3: Exec into the pod shell
-    const exec = await createExec();
-    if (!exec) throw new Error('Failed to create exec');
-    const stream = new PassThrough();
-    this.execStream = stream;
-    exec.exec(
-      this.podNamespace,
-      this.podName!,
-      'k9s', // container name
-      ['/bin/sh'],
-      stream,
-      stream,
-      stream,
-      true, // tty
-      (status: any) => {
-        if (status && status.status !== 'Success') {
-          this.emit('error', new Error('Exec failed: ' + JSON.stringify(status)));
-        }
-      }
-    );
-    this.setupStreamHandlers();
-    this.emit('started', { pod: this.podName });
+  _write(chunk: Buffer, _encoding: BufferEncoding, done: () => void): void {
+    this.onOutput(chunk);
+    done();
   }
 
-  private setupStreamHandlers(): void {
-    if (!this.execStream) return;
-    this.execStream.on('data', (data: Buffer) => {
-      if (!this.closed) {
-        this.emit('data', data.toString());
-      }
-    });
-    this.execStream.on('error', (err) => {
-      this.emit('error', err);
-    });
-    // No exit event for stream, rely on session close
-  }
-
-  write(data: string): void {
-    if (this.execStream && !this.closed) {
-      this.execStream.write(data);
-    }
-  }
-
-  // Resize is not supported with child_process.spawn (no PTY). Stub for compatibility.
-  resize(cols: number, rows: number): void {
-    this.config.cols = cols;
-    this.config.rows = rows;
-  }
-
-  kill(signal?: string): void {
-    this.close();
-  }
-
-  close(): void {
-    this.cleanup();
-    this.emit('closed');
-  }
-
-  private async cleanup(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.execStream) {
-      this.execStream.end();
-      this.execStream = null;
-    }
-    if (this.podName) {
-      try {
-        await deletePod({ metadata: { name: this.podName, namespace: this.podNamespace } } as any);
-      } catch (e) {
-        console.warn('Error deleting pod:', e);
-      }
-      this.podName = null;
-    }
-  }
-
-  private buildStartupCommand(): string {
-    const envSetup = 'export TERM=xterm-256color COLORTERM=truecolor';
-    const welcome = this.config.welcomeMessage || this.getDefaultWelcomeMessage();
-    return `${envSetup} && echo "${welcome}" && sh`;
-  }
-
-  private getDefaultWelcomeMessage(): string {
-    return 'Kubernetes Terminal ready!\\nAvailable: k9s, kubectl, nano, htop, tmux\\nRunning in-cluster with proper RBAC';
-  }
-
-  private getDefaultConfig(): Partial<TerminalConfig> {
-    return {
-      shell: 'sh',
-      cols: 80,
-      rows: 24,
-      cwd: process.env.HOME || '/tmp'
-    };
-  }
-
-  private getDefaultEnv(): Record<string, string> {
-    return {
-      ...process.env,
-      TERM: 'xterm-256color',
-      COLORTERM: 'truecolor',
-      COLUMNS: this.config.cols.toString(),
-      LINES: this.config.rows.toString(),
-      FORCE_COLOR: '1'
-    };
-  }
-
-  get isActive(): boolean {
-    return !this.closed && this.childProcess !== null;
-  }
-
-  get pid(): number | undefined {
-    return this.childProcess?.pid;
+  resize(columns: number, rows: number): void {
+    this.columns = columns;
+    this.rows = rows;
+    this.emit('resize');
   }
 }
 
 /**
- * Terminal Service Manager - Manages multiple terminal sessions
+ * Events: 'data' (Buffer of terminal output), 'ended' (the shell exited or dropped)
+ */
+export class TerminalSession extends EventEmitter {
+  private readonly stdin = new PassThrough();
+  private readonly output: TerminalOutput;
+  private readonly namespace = getK9sConfig().namespace;
+  private podName: string | null = null;
+  private connection: { close(): void } | null = null;
+  private ready = false;
+  private closing: Promise<void> | null = null;
+
+  constructor(public readonly sessionId: string, cols: number, rows: number) {
+    super();
+    this.output = new TerminalOutput(cols, rows, (data) => this.emit('data', data));
+  }
+
+  /** Create the pod, wait for it, and open a shell. Throws if any step fails. */
+  async start(): Promise<void> {
+    const manifest = buildTerminalPod(getK9sConfig(), getTerminalConfig().maxSessionTime / 1000);
+    const pod = await createPod(this.namespace, manifest);
+    this.podName = pod.metadata!.name!;
+
+    // The visitor may leave at any point below; whoever notices last deletes the pod
+    if (this.closing) return this.deletePod();
+    await this.waitUntilRunning(this.podName);
+    if (this.closing) return;
+
+    const connection = await createExec().exec(
+      this.namespace,
+      this.podName,
+      TERMINAL_CONTAINER,
+      SHELL_COMMAND,
+      this.output,
+      null, // a TTY has no separate stderr
+      this.stdin,
+      true
+    );
+    this.connection = connection;
+    if (this.closing) return connection.close();
+
+    connection.on('close', () => {
+      this.ready = false;
+      if (!this.closing) this.emit('ended');
+    });
+    this.ready = true;
+  }
+
+  private async waitUntilRunning(name: string): Promise<void> {
+    const deadline = Date.now() + POD_START_TIMEOUT_MS;
+    while (!this.closing) {
+      const { status } = await getPod(this.namespace, name);
+      if (status?.phase === 'Running') return;
+      if (status?.phase === 'Failed') {
+        throw new Error(`Pod ${name} failed: ${status.message || status.reason || 'unknown reason'}`);
+      }
+      if (Date.now() > deadline) throw new Error(`Pod ${name} was not running after ${POD_START_TIMEOUT_MS / 1000}s`);
+      await sleep(POD_POLL_MS);
+    }
+  }
+
+  write(data: string): void {
+    if (this.ready) this.stdin.write(data);
+  }
+
+  resize(cols: number, rows: number): void {
+    this.output.resize(cols, rows);
+  }
+
+  /** Close the shell and delete the pod. Safe to call more than once. */
+  close(): Promise<void> {
+    if (!this.closing) {
+      this.ready = false;
+      this.closing = Promise.resolve().then(async () => {
+        this.connection?.close();
+        this.stdin.end();
+        await this.deletePod();
+        this.emit('closed');
+      });
+    }
+    return this.closing;
+  }
+
+  private async deletePod(): Promise<void> {
+    const name = this.podName;
+    if (!name) return;
+    this.podName = null;
+    try {
+      await deletePod(this.namespace, name);
+    } catch (error) {
+      // The reaper and the pod's own deadline will catch it
+      logger.error('Could not delete terminal pod', { pod: name, error: String(error) });
+    }
+  }
+
+  get isActive(): boolean {
+    return this.ready;
+  }
+}
+
+/**
+ * Terminal Service Manager - tracks sessions and clears up abandoned pods
  */
 export class TerminalService {
   private sessions = new Map<string, TerminalSession>();
   private sessionCounter = 0;
 
-  createSession(config: TerminalConfig): TerminalSession {
+  createSession(cols: number, rows: number): TerminalSession {
     const sessionId = `terminal-${++this.sessionCounter}-${Date.now()}`;
-    const session = new TerminalSession(sessionId, config);
-    
-    // Auto-cleanup when session closes
-    session.on('closed', () => {
-      this.sessions.delete(sessionId);
-    });
-
+    const session = new TerminalSession(sessionId, cols, rows);
+    session.on('closed', () => this.sessions.delete(sessionId));
     this.sessions.set(sessionId, session);
     return session;
-  }
-
-  getSession(sessionId: string): TerminalSession | undefined {
-    return this.sessions.get(sessionId);
   }
 
   getAllSessions(): TerminalSession[] {
     return Array.from(this.sessions.values());
   }
 
-  closeSession(sessionId: string): boolean {
-    const session = this.sessions.get(sessionId);
-    if (session) {
-      session.close();
-      return true;
-    }
-    return false;
-  }
-
-  closeAllSessions(): void {
-    for (const session of this.sessions.values()) {
-      session.close();
-    }
-    this.sessions.clear();
-  }
-
   getActiveSessionCount(): number {
-    return Array.from(this.sessions.values()).filter(s => s.isActive).length;
+    return this.getAllSessions().filter((s) => s.isActive).length;
+  }
+
+  async closeAllSessions(): Promise<void> {
+    await Promise.all(this.getAllSessions().map((s) => s.close()));
+  }
+
+  /**
+   * Delete terminal pods that have outlived any session, such as those left by a
+   * crash or by earlier versions of this service, which never deleted theirs.
+   */
+  async reapAbandonedPods(): Promise<void> {
+    const { namespace } = getK9sConfig();
+    const oldest = Date.now() - getTerminalConfig().maxSessionTime;
+
+    const isAbandoned = ({ metadata, status }: V1Pod) =>
+      TERMINAL_POD_PREFIXES.includes(metadata?.generateName ?? '') &&
+      !metadata?.ownerReferences?.length &&
+      !metadata?.deletionTimestamp &&
+      (['Failed', 'Succeeded'].includes(status?.phase ?? '') ||
+        new Date(metadata?.creationTimestamp ?? Date.now()).getTime() < oldest);
+
+    try {
+      const names = (await listPods(namespace)).filter(isAbandoned).map((pod) => pod.metadata!.name!);
+      await Promise.all(names.map((name) => deletePod(namespace, name)));
+      if (names.length) logger.info('Deleted abandoned terminal pods', { count: names.length });
+    } catch (error) {
+      logger.warn('Could not check for abandoned terminal pods', { error: String(error) });
+    }
   }
 }

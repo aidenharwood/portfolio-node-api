@@ -110,9 +110,10 @@ export function configInfo(req: Request, res: Response): void {
       },
       terminal: {
         defaultSize: `${config.terminal.defaultCols}x${config.terminal.defaultRows}`,
-        shell: config.terminal.shell,
         heartbeatInterval: config.terminal.heartbeatInterval,
-        maxIdleTime: config.terminal.maxIdleTime
+        maxIdleTime: config.terminal.maxIdleTime,
+        maxSessionTime: config.terminal.maxSessionTime,
+        maxSessions: config.terminal.maxSessions
       },
       k9s: {
         enabled: config.k9s.enabled,
