@@ -5,9 +5,9 @@ import { getAllProjectsMeta, getProjectBySlug } from "./projects/projects";
 import { getAllImages, serveImage } from "./images/images";
 import { getStatusBadges } from "./argocd/argocd";
 import http from "http";
-import { createWsServer } from "./k9s/k9s";
+import { getK9sTerminalServer } from "./services/k9s-terminal-server";
 import bl4Router from "./bl4/bl4-api";
-import { getServerConfig } from "./config/app-config";
+import { getK9sConfig, getServerConfig } from "./config/app-config";
 import { createLogger } from "./utils/logger";
 import { healthCheck, terminalStats, configInfo } from "./routes/health";
 
@@ -298,8 +298,10 @@ const logger = createLogger('server');
 
 const server = http.createServer(app);
 
-// Initialize K9s WebSocket server
-createWsServer(server);
+// Start the public terminal, unless K9S_ENABLED=false
+if (getK9sConfig().enabled) {
+  getK9sTerminalServer().start(server);
+}
 
 server.listen(serverConfig.port, serverConfig.host, () => {
   logger.info('Portfolio API server started', {

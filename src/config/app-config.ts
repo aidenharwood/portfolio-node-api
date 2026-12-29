@@ -5,15 +5,16 @@
 export interface TerminalConfig {
   defaultCols: number;
   defaultRows: number;
-  shell: string;
-  shellArgs: string[];
   heartbeatInterval: number;
   maxIdleTime: number;
-  welcomeMessage: string;
+  maxSessionTime: number;
+  maxSessions: number;
+  allowedOrigins: string[];
 }
 
 export interface K9sConfig {
   enabled: boolean;
+  image: string;
   rbacServiceAccount: string;
   namespace: string;
   resources: {
@@ -69,17 +70,18 @@ class ConfigManager {
       terminal: {
         defaultCols: parseInt(process.env.TERMINAL_DEFAULT_COLS || '80', 10),
         defaultRows: parseInt(process.env.TERMINAL_DEFAULT_ROWS || '24', 10),
-        shell: process.env.TERMINAL_SHELL || 'sh',
-        shellArgs: this.parseStringArray(process.env.TERMINAL_SHELL_ARGS) || ['-c'],
         heartbeatInterval: parseInt(process.env.TERMINAL_HEARTBEAT_INTERVAL || '30000', 10),
         maxIdleTime: parseInt(process.env.TERMINAL_MAX_IDLE_TIME || '300000', 10), // 5 minutes
-        welcomeMessage: process.env.TERMINAL_WELCOME_MESSAGE || 
-          'Kubernetes Terminal Ready!\\nAvailable: k9s, kubectl, htop, nano, tmux\\nRunning in-cluster with RBAC'
+        maxSessionTime: parseInt(process.env.TERMINAL_MAX_SESSION_TIME || '900000', 10), // 15 minutes
+        maxSessions: parseInt(process.env.TERMINAL_MAX_SESSIONS || '3', 10),
+        allowedOrigins: this.parseStringArray(process.env.TERMINAL_ALLOWED_ORIGINS) ||
+          ['https://aidenharwood.uk', 'http://localhost:3000']
       },
       k9s: {
         enabled: process.env.K9S_ENABLED !== 'false',
-        rbacServiceAccount: process.env.K9S_SERVICE_ACCOUNT || 'portfolio-api-sa',
-        namespace: process.env.K9S_NAMESPACE || process.env.POD_NAMESPACE || 'default',
+        image: process.env.K9S_IMAGE || 'derailed/k9s:v0.60.0',
+        rbacServiceAccount: process.env.K9S_SERVICE_ACCOUNT || 'k9s-sa',
+        namespace: process.env.K9S_NAMESPACE || 'k9s',
         resources: {
           requests: {
             cpu: process.env.K9S_CPU_REQUEST || '100m',

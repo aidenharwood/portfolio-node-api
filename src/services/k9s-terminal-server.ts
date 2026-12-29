@@ -1,194 +1,119 @@
 /**
- * K9s Terminal Service - Refactored WebSocket terminal server
+ * K9s Terminal Server - accepts WebSocket connections for the public terminal
  */
+import type { IncomingMessage, Server } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { Server } from 'http';
-import { TerminalService } from '../services/terminal-service';
-import { WebSocketTerminalHandler } from '../services/websocket-terminal-handler';
+import { TerminalService } from './terminal-service';
+import { sendStatus, WebSocketTerminalHandler } from './websocket-terminal-handler';
 import { createLogger } from '../utils/logger';
 import { getTerminalConfig } from '../config/app-config';
 
 const logger = createLogger('k9s-service');
 
+const REAP_INTERVAL_MS = 5 * 60_000;
+
+/** The visitor's address: Cloudflare's header, then the ingress's, then the socket's. */
+function clientAddress(req: IncomingMessage): string {
+  const header = req.headers['cf-connecting-ip'] ?? req.headers['x-forwarded-for'];
+  const value = Array.isArray(header) ? header[0] : header;
+  return value?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+}
+
 export class K9sTerminalServer {
   private wss: WebSocketServer | null = null;
-  private terminalService: TerminalService;
-  private activeConnections = new Set<WebSocketTerminalHandler>();
+  private terminalService = new TerminalService();
+  private connections = new Map<WebSocket, string>();
+  private reaper: NodeJS.Timeout | null = null;
 
   constructor() {
-    this.terminalService = new TerminalService();
     this.setupGracefulShutdown();
   }
 
-  /**
-   * Initialize the WebSocket server
-   */
   start(server: Server): void {
     const config = getTerminalConfig();
-    
-    this.wss = new WebSocketServer({ 
-      server, 
-      path: '/k9s'
-    });
 
-    this.wss.on('connection', (ws: WebSocket, req) => {
-      this.handleConnection(ws, req);
-    });
-
-    logger.info('K9s WebSocket server started', { 
+    this.wss = new WebSocketServer({
+      server,
       path: '/k9s',
-      config: {
-        defaultSize: `${config.defaultCols}x${config.defaultRows}`,
-        heartbeatInterval: config.heartbeatInterval,
-        maxIdleTime: config.maxIdleTime
-      }
+      maxPayload: 64 * 1024,
+      verifyClient: ({ origin }: { origin: string }) => config.allowedOrigins.includes(origin)
     });
+    this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
+
+    void this.terminalService.reapAbandonedPods();
+    this.reaper = setInterval(() => void this.terminalService.reapAbandonedPods(), REAP_INTERVAL_MS);
+
+    logger.info('Terminal WebSocket server started', { path: '/k9s', maxSessions: config.maxSessions });
   }
 
-  /**
-   * Handle new WebSocket connection
-   */
-  private handleConnection(ws: WebSocket, req: any): void {
-    const clientIp = req.socket.remoteAddress;
-    const connectionId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    
-    logger.info('New terminal connection', { 
-      connectionId, 
-      clientIp,
-      activeConnections: this.activeConnections.size
-    });
-
+  private handleConnection(ws: WebSocket, req: IncomingMessage): void {
     const config = getTerminalConfig();
-    const handler = new WebSocketTerminalHandler(
-      ws,
-      this.terminalService,
-      {
-        defaultCols: config.defaultCols,
-        defaultRows: config.defaultRows,
-        heartbeatInterval: config.heartbeatInterval,
-        maxIdleTime: config.maxIdleTime
-      },
-      logger.child({ connectionId })
-    );
+    const address = clientAddress(req);
 
-    this.activeConnections.add(handler);
-
-    // Clean up when connection closes
-    ws.on('close', () => {
-      this.activeConnections.delete(handler);
-      logger.info('Terminal connection closed', { 
-        connectionId,
-        remainingConnections: this.activeConnections.size
-      });
-    });
-
-    // Send initial connection message
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'connection',
-        message: 'Connected to K9s Terminal Server',
-        connectionId
-      }));
+    const refusal = [...this.connections.values()].includes(address)
+      ? 'You already have a terminal open. Close that one first.'
+      : this.connections.size >= config.maxSessions
+        ? 'Every terminal is in use right now. Please try again in a few minutes.'
+        : null;
+    if (refusal) {
+      sendStatus(ws, 'ended', refusal);
+      ws.close(1013);
+      return;
     }
+
+    const connectionId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+    this.connections.set(ws, address);
+    ws.on('close', () => {
+      this.connections.delete(ws);
+      logger.info('Terminal connection closed', { connectionId, remaining: this.connections.size });
+    });
+    logger.info('New terminal connection', { connectionId, active: this.connections.size });
+
+    new WebSocketTerminalHandler(ws, this.terminalService, config, logger.child({ connectionId }));
   }
 
-  /**
-   * Get server statistics
-   */
   getStats() {
     return {
-      activeConnections: this.activeConnections.size,
+      activeConnections: this.connections.size,
       activeSessions: this.terminalService.getActiveSessionCount(),
-      allSessions: this.terminalService.getAllSessions().map(s => ({
-        sessionId: s.sessionId,
-        isActive: s.isActive,
-        pid: s.pid
-      }))
+      allSessions: this.terminalService.getAllSessions().map(({ sessionId, isActive }) => ({ sessionId, isActive }))
     };
   }
 
-  /**
-   * Gracefully shutdown the server
-   */
+  /** Tell visitors, close every session and wait for their pods to be deleted. */
   async shutdown(): Promise<void> {
-    logger.info('Shutting down K9s terminal server...');
-
-    if (this.wss) {
-      // Close all WebSocket connections
-      for (const client of this.wss.clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify({
-            type: 'server_shutdown',
-            message: 'Server is shutting down'
-          }));
-          client.close(1001, 'Server shutdown');
-        }
-      }
-
-      // Close the WebSocket server
-      await new Promise<void>((resolve) => {
-        this.wss!.close(() => {
-          logger.info('WebSocket server closed');
-          resolve();
-        });
-      });
+    logger.info('Shutting down terminal server');
+    if (this.reaper) clearInterval(this.reaper);
+    for (const ws of this.connections.keys()) {
+      sendStatus(ws, 'ended', 'The server is restarting. Please reconnect in a moment.');
+      ws.close(1001);
     }
-
-    // Close all terminal sessions
-    this.terminalService.closeAllSessions();
-    this.activeConnections.clear();
-
-    logger.info('K9s terminal server shutdown complete');
+    await this.terminalService.closeAllSessions();
+    this.wss?.close();
   }
 
-  /**
-   * Setup graceful shutdown handlers
-   */
   private setupGracefulShutdown(): void {
-    const handleShutdown = (signal: string) => {
-      logger.info(`Received ${signal}, initiating graceful shutdown`);
-      this.shutdown().then(() => {
-        process.exit(0);
-      }).catch((error) => {
-        logger.error('Error during shutdown', { error });
-        process.exit(1);
-      });
-    };
+    const stop = (code: number) => this.shutdown().finally(() => process.exit(code));
 
-    process.on('SIGTERM', () => handleShutdown('SIGTERM'));
-    process.on('SIGINT', () => handleShutdown('SIGINT'));
-    
-    // Handle uncaught exceptions
+    process.on('SIGTERM', () => stop(0));
+    process.on('SIGINT', () => stop(0));
     process.on('uncaughtException', (error) => {
-      logger.error('Uncaught exception', { error });
-      this.shutdown().finally(() => process.exit(1));
+      logger.error('Uncaught exception', { error: error.stack ?? String(error) });
+      stop(1);
     });
-
     process.on('unhandledRejection', (reason) => {
-      logger.error('Unhandled rejection', { reason });
-      this.shutdown().finally(() => process.exit(1));
+      logger.error('Unhandled rejection', { reason: String(reason) });
+      stop(1);
     });
   }
 }
 
-// Export singleton instance and factory function
 let serverInstance: K9sTerminalServer | null = null;
 
-/**
- * Get or create the K9s terminal server instance
- */
+/** Get or create the terminal server instance */
 export function getK9sTerminalServer(): K9sTerminalServer {
   if (!serverInstance) {
     serverInstance = new K9sTerminalServer();
   }
   return serverInstance;
-}
-
-/**
- * Legacy function for backward compatibility
- * @deprecated Use getK9sTerminalServer().start(server) instead
- */
-export function createWsServer(server: Server): void {
-  const k9sServer = getK9sTerminalServer();
-  k9sServer.start(server);
 }

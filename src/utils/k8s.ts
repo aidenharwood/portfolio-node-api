@@ -1,83 +1,39 @@
+/**
+ * Thin wrappers around the Kubernetes client. Errors are left to the caller, so a
+ * failed call is never mistaken for a successful one.
+ */
 import * as k8s from "@kubernetes/client-node";
-import {
-  ConfigurationOptions,
-  CoreV1ApiCreateNamespacedPodRequest,
-  V1Pod,
-} from "@kubernetes/client-node";
+import type { V1Pod } from "@kubernetes/client-node";
 
-export async function createK8sClient() {
-  const kc = new k8s.KubeConfig();
-  try {
-    kc.loadFromCluster();
-    return kc.makeApiClient(k8s.CoreV1Api);
-  } catch (e) {
-    console.warn("Could not load kubeconfig:", e);
-    return;
+let kubeConfig: k8s.KubeConfig | null = null;
+
+function getKubeConfig(): k8s.KubeConfig {
+  if (!kubeConfig) {
+    kubeConfig = new k8s.KubeConfig();
+    // KUBECONFIG or ~/.kube/config when present (local development), else in-cluster
+    kubeConfig.loadFromDefault();
   }
+  return kubeConfig;
 }
 
-export async function createExec() {
-  const kc = new k8s.KubeConfig();
-  try {
-    kc.loadFromCluster();
-    const exec = new k8s.Exec(kc);
-    return exec;
-  } catch (e) {
-    console.warn("Could not load kubeconfig:", e);
-    return;
-  }
-}
+const core = () => getKubeConfig().makeApiClient(k8s.CoreV1Api);
 
-export async function createAttach() {
-  const kc = new k8s.KubeConfig();
-  try {
-    kc.loadFromCluster();
-    const attach = new k8s.Attach(kc);
-    return attach;
-  } catch (e) {
-    console.warn("Could not load kubeconfig:", e);
-    return;
-  }
-}
+export const createExec = () => new k8s.Exec(getKubeConfig());
 
-export async function getPodStatus(pod: V1Pod) {
-  try {
-    const k8sApi = await createK8sClient();
-    return await k8sApi?.readNamespacedPodStatus({
-      name: pod.metadata?.name ?? "",
-      namespace: pod.metadata?.namespace ?? "",
-    });
-  } catch (e) {
-    console.error("Error creating pod:", e);
-    return;
-  }
-}
+export const createPod = (namespace: string, body: V1Pod): Promise<V1Pod> =>
+  core().createNamespacedPod({ namespace, body });
 
-export async function createPod(
-  metadata: CoreV1ApiCreateNamespacedPodRequest,
-  options: ConfigurationOptions
-) {
-  try {
-    const k8sApi = await createK8sClient();
-    return await k8sApi?.createNamespacedPod(metadata, options);
-  } catch (e) {
-    console.error("Error creating pod:", e);
-    return;
-  }
-}
+export const getPod = (namespace: string, name: string): Promise<V1Pod> =>
+  core().readNamespacedPod({ namespace, name });
 
-export async function deletePod(pod: V1Pod) {
+export const listPods = async (namespace: string): Promise<V1Pod[]> =>
+  (await core().listNamespacedPod({ namespace })).items;
+
+/** Delete a pod. One that is already gone counts as deleted. */
+export async function deletePod(namespace: string, name: string): Promise<void> {
   try {
-    const k8sApi = await createK8sClient();
-    return await k8sApi?.deleteNamespacedPod(
-      {
-        name: pod.metadata?.name ?? "",
-        namespace: pod.metadata?.namespace ?? "",
-      },
-      {}
-    );
-  } catch (e) {
-    console.error("Error deleting pod:", e);
-    return;
+    await core().deleteNamespacedPod({ namespace, name, gracePeriodSeconds: 1 });
+  } catch (error) {
+    if ((error as { code?: number }).code !== 404) throw error;
   }
 }
