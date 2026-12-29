@@ -2,11 +2,12 @@
  * Terminal Service - one throwaway pod and one exec'd shell per session
  */
 import { EventEmitter } from 'events';
+import { networkInterfaces } from 'os';
 import { PassThrough, Writable } from 'stream';
 import type { V1Pod } from '@kubernetes/client-node';
 import { buildTerminalPod, TERMINAL_CONTAINER, TERMINAL_POD_PREFIXES } from '../k9s/terminal-pod';
 import { createExec, createPod, deletePod, getPod, listPods } from '../utils/k8s';
-import { getK9sConfig, getTerminalConfig } from '../config/app-config';
+import { getK9sConfig, getServerConfig, getTerminalConfig } from '../config/app-config';
 import { createLogger } from '../utils/logger';
 
 const logger = createLogger('terminal-service');
@@ -25,6 +26,32 @@ const SHELL_COMMAND = [
     'exec /bin/sh'
   ].join('; ')
 ];
+
+/**
+ * Checks from inside the pod that its network policy is really being enforced: it must
+ * reach the Kubernetes API (which proves the check itself works) but neither this API nor
+ * the internet. A cluster can accept a policy and silently ignore it, for example when it
+ * is a Cilium policy and Cilium doesn't run the pod network.
+ */
+const ISOLATION_ATTEMPTS = 6;
+const isolationCheck = (address: string, port: number) => [
+  '/bin/sh',
+  '-c',
+  [
+    'reach() { nc -z -w 2 "$1" "$2" </dev/null >/dev/null 2>&1; }',
+    'reach "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT" || exit 3',
+    `reach ${address} ${port} && exit 4`,
+    'reach 1.1.1.1 443 && exit 5',
+    'exit 0'
+  ].join('; ')
+];
+
+/** This API's own address, which any pod could reach if nothing stopped it. */
+function ownAddress(): string {
+  const address = Object.values(networkInterfaces()).flat().find((a) => a?.family === 'IPv4' && !a.internal)?.address;
+  if (!address) throw new Error('Could not find an address to check isolation against');
+  return address;
+}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -76,6 +103,8 @@ export class TerminalSession extends EventEmitter {
     if (this.closing) return this.deletePod();
     await this.waitUntilRunning(this.podName);
     if (this.closing) return;
+    await this.waitUntilIsolated(this.podName);
+    if (this.closing) return;
 
     const connection = await createExec().exec(
       this.namespace,
@@ -108,6 +137,36 @@ export class TerminalSession extends EventEmitter {
       if (Date.now() > deadline) throw new Error(`Pod ${name} was not running after ${POD_START_TIMEOUT_MS / 1000}s`);
       await sleep(POD_POLL_MS);
     }
+  }
+
+  /** Refuse to hand over a shell that could reach more than the Kubernetes API. */
+  private async waitUntilIsolated(name: string): Promise<void> {
+    const command = isolationCheck(ownAddress(), getServerConfig().port);
+    let result = '';
+    // Policies can take a moment to apply to a new pod
+    for (let attempt = 0; attempt < ISOLATION_ATTEMPTS && !this.closing; attempt++) {
+      if (attempt) await sleep(1000);
+      result = await this.runCheck(name, command);
+      if (result === 'Success') return;
+    }
+    if (!this.closing) throw new Error(`Pod ${name} is not isolated from the network: ${result}`);
+  }
+
+  /** Run a command in the pod and return 'Success', or why it failed. */
+  private runCheck(name: string, command: string[]): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => resolve('the check timed out'), 15_000);
+      const discard = new Writable({ write: (_chunk, _encoding, done) => done() });
+      createExec()
+        .exec(this.namespace, name, TERMINAL_CONTAINER, command, discard, discard, null, false, (status) => {
+          clearTimeout(timeout);
+          resolve(status.status === 'Success' ? 'Success' : status.message ?? 'unknown reason');
+        })
+        .catch((error) => {
+          clearTimeout(timeout);
+          reject(error);
+        });
+    });
   }
 
   write(data: string): void {
