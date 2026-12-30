@@ -4,6 +4,7 @@
 import { EventEmitter } from 'events';
 import { networkInterfaces } from 'os';
 import { PassThrough, Writable } from 'stream';
+import type { WebSocket } from 'ws';
 import type { V1Pod } from '@kubernetes/client-node';
 import { buildTerminalPod, TERMINAL_CONTAINER, TERMINAL_POD_PREFIXES } from '../k9s/terminal-pod';
 import { createExec, createPod, deletePod, getPod, listPods } from '../utils/k8s';
@@ -84,7 +85,7 @@ export class TerminalSession extends EventEmitter {
   private readonly output: TerminalOutput;
   private readonly namespace = getK9sConfig().namespace;
   private podName: string | null = null;
-  private connection: { close(): void } | null = null;
+  private connection: WebSocket | null = null;
   private ready = false;
   private closing: Promise<void> | null = null;
 
@@ -106,7 +107,7 @@ export class TerminalSession extends EventEmitter {
     await this.waitUntilIsolated(this.podName);
     if (this.closing) return;
 
-    const connection = await createExec().exec(
+    const connection = (await createExec().exec(
       this.namespace,
       this.podName,
       TERMINAL_CONTAINER,
@@ -115,7 +116,7 @@ export class TerminalSession extends EventEmitter {
       null, // a TTY has no separate stderr
       this.stdin,
       true
-    );
+    )) as WebSocket;
     this.connection = connection;
     if (this.closing) return connection.close();
 
@@ -175,6 +176,19 @@ export class TerminalSession extends EventEmitter {
 
   resize(cols: number, rows: number): void {
     this.output.resize(cols, rows);
+  }
+
+  /** Input accepted from the visitor that the pod hasn't taken yet, in bytes. */
+  get inputBacklog(): number {
+    return this.connection?.bufferedAmount ?? 0;
+  }
+
+  pauseOutput(): void {
+    this.connection?.pause();
+  }
+
+  resumeOutput(): void {
+    this.connection?.resume();
   }
 
   /** Close the shell and delete the pod. Safe to call more than once. */

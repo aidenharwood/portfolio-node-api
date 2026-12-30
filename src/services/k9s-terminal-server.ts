@@ -12,6 +12,11 @@ const logger = createLogger('k9s-service');
 
 const REAP_INTERVAL_MS = 5 * 60_000;
 
+/** How many terminals can be opened in any ten minutes, by one visitor and by everyone. */
+const OPENING_WINDOW_MS = 10 * 60_000;
+const MAX_OPENED_BY_VISITOR = 6;
+const MAX_OPENED_BY_ALL = 40;
+
 /** The visitor's address: Cloudflare's header, then the ingress's, then the socket's. */
 function clientAddress(req: IncomingMessage): string {
   const header = req.headers['cf-connecting-ip'] ?? req.headers['x-forwarded-for'];
@@ -23,6 +28,7 @@ export class K9sTerminalServer {
   private wss: WebSocketServer | null = null;
   private terminalService = new TerminalService();
   private connections = new Map<WebSocket, string>();
+  private openings: { address: string; at: number }[] = [];
   private reaper: NodeJS.Timeout | null = null;
 
   constructor() {
@@ -50,11 +56,7 @@ export class K9sTerminalServer {
     const config = getTerminalConfig();
     const address = clientAddress(req);
 
-    const refusal = [...this.connections.values()].includes(address)
-      ? 'You already have a terminal open. Close that one first.'
-      : this.connections.size >= config.maxSessions
-        ? 'Every terminal is in use right now. Please try again in a few minutes.'
-        : null;
+    const refusal = this.reasonToRefuse(address, config.maxSessions);
     if (refusal) {
       sendStatus(ws, 'ended', refusal);
       ws.close(1013);
@@ -63,6 +65,7 @@ export class K9sTerminalServer {
 
     const connectionId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
     this.connections.set(ws, address);
+    this.openings.push({ address, at: Date.now() });
     ws.on('close', () => {
       this.connections.delete(ws);
       logger.info('Terminal connection closed', { connectionId, remaining: this.connections.size });
@@ -70,6 +73,25 @@ export class K9sTerminalServer {
     logger.info('New terminal connection', { connectionId, active: this.connections.size });
 
     new WebSocketTerminalHandler(ws, this.terminalService, config, logger.child({ connectionId }));
+  }
+
+  private reasonToRefuse(address: string, maxSessions: number): string | null {
+    const since = Date.now() - OPENING_WINDOW_MS;
+    this.openings = this.openings.filter(({ at }) => at > since);
+
+    if ([...this.connections.values()].includes(address)) {
+      return 'You already have a terminal open. Close that one first.';
+    }
+    if (this.connections.size >= maxSessions) {
+      return 'Every terminal is in use right now. Please try again in a few minutes.';
+    }
+    if (
+      this.openings.length >= MAX_OPENED_BY_ALL ||
+      this.openings.filter((opening) => opening.address === address).length >= MAX_OPENED_BY_VISITOR
+    ) {
+      return 'That’s a lot of terminals. Please try again in ten minutes.';
+    }
+    return null;
   }
 
   getStats() {
