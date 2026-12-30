@@ -4,6 +4,7 @@
 import { EventEmitter } from 'events';
 import { networkInterfaces } from 'os';
 import { PassThrough, Writable } from 'stream';
+import type { WebSocket } from 'ws';
 import type { V1Pod } from '@kubernetes/client-node';
 import { buildTerminalPod, TERMINAL_CONTAINER, TERMINAL_POD_PREFIXES } from '../k9s/terminal-pod';
 import { createExec, createPod, deletePod, getPod, listPods } from '../utils/k8s';
@@ -32,18 +33,30 @@ const SHELL_COMMAND = [
  * reach the Kubernetes API (which proves the check itself works) but neither this API nor
  * the internet. A cluster can accept a policy and silently ignore it, for example when it
  * is a Cilium policy and Cilium doesn't run the pod network.
+ *
+ * It must also be alone on IPv6. Linux gives every pod an fe80:: address, even in an
+ * IPv4-only cluster, and k3s enforces no policy on it, so the node and every other pod
+ * would be open. A ping to all neighbours is answered by the pod itself (which proves the
+ * ping works) and should be answered by nobody else. The bootstrap chart's
+ * host/no-pod-ipv6.sh is what makes that true.
  */
 const ISOLATION_ATTEMPTS = 6;
+const OPEN_OVER_IPV6 = 7;
 const isolationCheck = (address: string, port: number) => [
   '/bin/sh',
   '-c',
   [
     'reach() { nc -z -w 2 "$1" "$2" </dev/null >/dev/null 2>&1; }',
+    'has_ipv6() { grep -qv " lo$" /proc/net/if_inet6 2>/dev/null; }',
+    '{ has_ipv6 && ping -6 -c 2 -w 3 ff02::1%eth0 >/tmp/neighbours 2>&1; } & ping=$!',
     'reach "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT" || exit 3',
     `reach ${address} ${port} && exit 4`,
     'reach 1.1.1.1 443 && exit 5',
-    'exit 0'
-  ].join('; ')
+    'wait $ping; has_ipv6 || exit 0',
+    'answers=$(sed -n "s/.* from \\(.*\\): seq=.*/\\1/p" /tmp/neighbours | sort -u | wc -l); rm -f /tmp/neighbours',
+    '[ "$answers" -ge 1 ] || exit 6',
+    `[ "$answers" -eq 1 ] || exit ${OPEN_OVER_IPV6}`
+  ].join('\n')
 ];
 
 /** This API's own address, which any pod could reach if nothing stopped it. */
@@ -84,7 +97,7 @@ export class TerminalSession extends EventEmitter {
   private readonly output: TerminalOutput;
   private readonly namespace = getK9sConfig().namespace;
   private podName: string | null = null;
-  private connection: { close(): void } | null = null;
+  private connection: WebSocket | null = null;
   private ready = false;
   private closing: Promise<void> | null = null;
 
@@ -106,7 +119,7 @@ export class TerminalSession extends EventEmitter {
     await this.waitUntilIsolated(this.podName);
     if (this.closing) return;
 
-    const connection = await createExec().exec(
+    const connection = (await createExec().exec(
       this.namespace,
       this.podName,
       TERMINAL_CONTAINER,
@@ -115,7 +128,7 @@ export class TerminalSession extends EventEmitter {
       null, // a TTY has no separate stderr
       this.stdin,
       true
-    );
+    )) as WebSocket;
     this.connection = connection;
     if (this.closing) return connection.close();
 
@@ -148,6 +161,7 @@ export class TerminalSession extends EventEmitter {
       if (attempt) await sleep(1000);
       result = await this.runCheck(name, command);
       if (result === 'Success') return;
+      if (result.endsWith(`exit code ${OPEN_OVER_IPV6}`)) break; // no policy will change this
     }
     if (!this.closing) throw new Error(`Pod ${name} is not isolated from the network: ${result}`);
   }
@@ -175,6 +189,19 @@ export class TerminalSession extends EventEmitter {
 
   resize(cols: number, rows: number): void {
     this.output.resize(cols, rows);
+  }
+
+  /** Input accepted from the visitor that the pod hasn't taken yet, in bytes. */
+  get inputBacklog(): number {
+    return this.connection?.bufferedAmount ?? 0;
+  }
+
+  pauseOutput(): void {
+    this.connection?.pause();
+  }
+
+  resumeOutput(): void {
+    this.connection?.resume();
   }
 
   /** Close the shell and delete the pod. Safe to call more than once. */

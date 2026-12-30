@@ -7,6 +7,7 @@
  */
 import { WebSocket } from 'ws';
 import { TerminalService, TerminalSession } from './terminal-service';
+import { FlowGate, type FlowLimits } from './flow-gate';
 import { Logger } from '../utils/logger';
 
 export interface WebSocketTerminalConfig {
@@ -21,6 +22,14 @@ type ClientMessage =
   | { type: 'init' | 'resize'; cols?: unknown; rows?: unknown }
   | { type: 'data'; data?: unknown }
   | { type: 'ping' };
+
+/** Far more than anyone types, and enough to paste a file. */
+const INPUT_LIMITS: FlowLimits = { rate: 32 * 1024, burst: 256 * 1024 };
+/** Plenty for k9s to redraw constantly, without letting `yes` take over a home connection. */
+const OUTPUT_LIMITS: FlowLimits = { rate: 256 * 1024, burst: 1024 * 1024 };
+
+/** The page asks for a session as soon as it connects. Anything slower is only holding a place. */
+const INIT_TIMEOUT_MS = 10_000;
 
 export type SessionState = 'starting' | 'ready' | 'ended';
 
@@ -37,6 +46,8 @@ export function sendStatus(ws: WebSocket, state: SessionState, message: string):
 export class WebSocketTerminalHandler {
   private session: TerminalSession | null = null;
   private readonly timers: NodeJS.Timeout[] = [];
+  private readonly input: FlowGate;
+  private readonly output: FlowGate;
   private lastInput = Date.now();
   private responding = true;
   private finished = false;
@@ -47,7 +58,18 @@ export class WebSocketTerminalHandler {
     private config: WebSocketTerminalConfig,
     private logger: Logger
   ) {
-    this.ws.on('message', (data) => this.handleMessage(data.toString()));
+    this.input = new FlowGate(INPUT_LIMITS, ws, () => this.session?.inputBacklog ?? 0);
+    this.output = new FlowGate(
+      OUTPUT_LIMITS,
+      { pause: () => this.session?.pauseOutput(), resume: () => this.session?.resumeOutput() },
+      () => ws.bufferedAmount
+    );
+
+    this.ws.on('message', (data) => {
+      const raw = data.toString();
+      this.handleMessage(raw);
+      this.input.passed(raw.length);
+    });
     this.ws.on('pong', () => { this.responding = true; });
     this.ws.on('close', () => this.finish());
     this.ws.on('error', (error) => {
@@ -57,6 +79,7 @@ export class WebSocketTerminalHandler {
 
     this.timers.push(
       setInterval(() => this.checkConnection(), config.heartbeatInterval),
+      setTimeout(() => this.session || this.finish('No terminal was asked for.'), INIT_TIMEOUT_MS),
       setTimeout(
         () => this.finish(`Sessions last ${minutes(config.maxSessionTime)}, and this one is up.`),
         config.maxSessionTime
@@ -102,7 +125,9 @@ export class WebSocketTerminalHandler {
     const session = this.terminalService.createSession(...this.size(cols, rows));
     this.session = session;
     session.on('data', (data: Buffer) => {
-      if (this.ws.readyState === WebSocket.OPEN) this.ws.send(data, { binary: true });
+      if (this.ws.readyState !== WebSocket.OPEN) return;
+      this.ws.send(data, { binary: true });
+      this.output.passed(data.length);
     });
     session.on('ended', () => this.finish('The shell exited.'));
 
@@ -136,6 +161,8 @@ export class WebSocketTerminalHandler {
     if (this.finished) return;
     this.finished = true;
     this.timers.forEach((timer) => clearTimeout(timer));
+    this.input.open();
+    this.output.open();
     void this.session?.close();
     if (reason) sendStatus(this.ws, 'ended', reason);
     if (this.ws.readyState === WebSocket.OPEN) this.ws.close(1000);

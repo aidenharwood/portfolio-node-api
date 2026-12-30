@@ -66,8 +66,9 @@ export function buildTerminalPod(config: K9sConfig, maxSessionSeconds: number): 
         {
           name: TERMINAL_CONTAINER,
           image: config.image,
-          // Idles until the API execs a shell into it
-          command: ["sleep", String(maxSessionSeconds + 120)],
+          // Idles until the API execs a shell into it. Its output goes nowhere: otherwise a
+          // visitor could write to it through /proc and fill the node's disk with pod logs.
+          command: ["/bin/sh", "-c", `exec sleep ${maxSessionSeconds + 120} </dev/null >/dev/null 2>&1`],
           workingDir: HOME,
           securityContext: lockedDown,
           env: [
@@ -87,12 +88,14 @@ export function buildTerminalPod(config: K9sConfig, maxSessionSeconds: number): 
           ],
         },
       ],
-      // The root filesystem is read-only, so these size limits cap all storage
+      // The root filesystem is read-only, so these are all the storage there is. They live in
+      // memory because that makes the size a hard limit, counted against the pod's own memory.
+      // On disk it is only checked now and then, and a visitor can write gigabytes in between.
       volumes: [
         { name: "scripts", configMap: { name: "k9s-scripts" } },
-        { name: "kubeconfig", emptyDir: { sizeLimit: "1Mi" } },
-        { name: "home", emptyDir: { sizeLimit: "32Mi" } },
-        { name: "tmp", emptyDir: { sizeLimit: "16Mi" } },
+        { name: "kubeconfig", emptyDir: { medium: "Memory", sizeLimit: "1Mi" } },
+        { name: "home", emptyDir: { medium: "Memory", sizeLimit: "32Mi" } },
+        { name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "16Mi" } },
       ],
     },
   };
